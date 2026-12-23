@@ -194,9 +194,12 @@ async function runEdrProfile(profile) {
             return;
         }
 
-        // Phase 1 ok — poll for Phase 2 completion.
+        // Phase 1 ok — poll for Phase 2 completion. Bound the client poll
+        // by the profile's configured correlation window instead of a
+        // hardcoded timeout shorter than the server's wait.
         setStatus('edr', profile, 'running', 'Phase 2: correlating Elastic alerts…');
-        const final = await pollEdr(profile);
+        const waitWindow = Number((phase1.summary || {}).wait_seconds_for_alerts) || 120;
+        const final = await pollEdr(profile, 3000, (waitWindow + 30) * 1000);
         if (!final) {
             setStatus('edr', profile, 'failed', 'Phase 2 timed out');
             return;

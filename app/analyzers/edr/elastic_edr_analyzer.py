@@ -53,6 +53,20 @@ logger = logging.getLogger(__name__)
 # risk_analyzer.py). The orchestrator just classifies; scoring is downstream.
 HIGH_SEVERITY = {"high", "critical"}
 
+# Elastic Defend response actions that mean the endpoint actually terminated
+# the process. A rule alert without one is detect-only and must not be read
+# as "killed by EDR".
+_KILL_RESPONSE_ACTIONS = {
+    "kill_process",
+    "kill-process",
+    "terminate_process",
+    "terminate-process",
+}
+
+# Whiskers deletes the dropped payload after the run; that cleanup is
+# LitterBox housekeeping, not payload behavior.
+_AGENT_PROCESS_NAMES = {"whiskers.exe"}
+
 
 class ElasticEdrAnalyzer(BaseAnalyzer):
     """Per-profile analyzer. The manager creates one of these per registered
@@ -390,14 +404,15 @@ class ElasticEdrAnalyzer(BaseAnalyzer):
             }
 
         # Step 4 — wait for exec to exit, with a timeout.
-        self._wait_for_exit(self.profile.exec_timeout_seconds)
+        still_running = self._wait_for_exit(self.profile.exec_timeout_seconds)
         exec_end = datetime.now(timezone.utc)
 
-        # Step 5 — kill (idempotent; no-op if already exited).
-        try:
-            self.agent.kill()
-        except (AgentUnreachable, AgentError) as exc:
-            logger.warning("kill request failed (non-fatal): %s", exc)
+        # Step 5 — kill only if the process is still alive at the timeout.
+        if still_running:
+            try:
+                self.agent.kill()
+            except (AgentUnreachable, AgentError) as exc:
+                logger.warning("kill request failed (non-fatal): %s", exc)
 
         # Step 6 — pull execution logs.
         try:
@@ -499,9 +514,10 @@ class ElasticEdrAnalyzer(BaseAnalyzer):
         while time.monotonic() < deadline:
             run_end = datetime.now(timezone.utc)
             try:
-                latest = self.elastic.fetch_alerts(
+                fetched = self.elastic.fetch_alerts(
                     hostname, run_start, run_end, file_name=file_name
                 )
+                latest = self._drop_agent_cleanup_alerts(fetched, file_name)
                 last_error = None
             except ElasticUnreachable as exc:
                 last_error = {"sub_status": "elastic_unreachable", "message": str(exc)}
@@ -531,10 +547,10 @@ class ElasticEdrAnalyzer(BaseAnalyzer):
 
     # ---- helpers --------------------------------------------------------
 
-    def _wait_for_exit(self, timeout_seconds: int) -> None:
+    def _wait_for_exit(self, timeout_seconds: int) -> bool:
         """Poll /api/logs/execution until status moves out of 'running' or
-        the timeout fires. Returns either way — the caller will issue kill
-        afterward, which is a no-op if the process already exited."""
+        the timeout fires. Returns True if the process is still running and
+        needs an explicit kill; False once it exited or was killed."""
         deadline = time.monotonic() + timeout_seconds
         poll_interval = 1.0
         while time.monotonic() < deadline:
@@ -547,8 +563,79 @@ class ElasticEdrAnalyzer(BaseAnalyzer):
                 continue
             status = (logs.get("status") or "").lower()
             if status and status != "running":
-                return
+                return False
             time.sleep(poll_interval)
+        return True
+
+    @classmethod
+    def _drop_agent_cleanup_alerts(
+        cls, alerts: List[Alert], file_name: Optional[str]
+    ) -> List[Alert]:
+        """Drop alert groups caused by Whiskers deleting the dropped sample.
+
+        Elastic's EQL sequence rules fan out into separate signal documents
+        per correlated event, all sharing `kibana.alert.group.id`. When one
+        member is a file deletion performed by Whiskers.exe on our payload,
+        the whole group is LitterBox housekeeping — not a payload detection.
+        Older agents deleted the sample 500ms after process exit, which
+        reliably triggered "Process Termination followed by Deletion".
+        """
+        flagged_groups = set()
+        for alert in alerts:
+            raw = alert.raw or {}
+            if cls._is_agent_cleanup_hit(raw, file_name):
+                gid = cls._alert_group_id(raw)
+                if gid:
+                    flagged_groups.add(gid)
+
+        kept: List[Alert] = []
+        dropped = 0
+        for alert in alerts:
+            raw = alert.raw or {}
+            gid = cls._alert_group_id(raw)
+            if (gid and gid in flagged_groups) or cls._is_agent_cleanup_hit(raw, file_name):
+                dropped += 1
+            else:
+                kept.append(alert)
+        if dropped:
+            logger.info(
+                "Dropped %d agent-cleanup alert(s) for file=%s",
+                dropped,
+                file_name or "*",
+            )
+        return kept
+
+    @staticmethod
+    def _is_agent_cleanup_hit(raw: dict, file_name: Optional[str]) -> bool:
+        proc = raw.get("process") or {}
+        if str(proc.get("name") or "").lower() not in _AGENT_PROCESS_NAMES:
+            return False
+        event = raw.get("event") or {}
+        actions = event.get("action")
+        if isinstance(actions, str):
+            actions = [actions]
+        if not any(str(a).lower() == "deletion" for a in actions or []):
+            return False
+        fname = (raw.get("file") or {}).get("name")
+        if not fname:
+            return False
+        if file_name and str(fname).lower() != file_name.lower():
+            return False
+        return True
+
+    @staticmethod
+    def _alert_group_id(raw: dict) -> Optional[str]:
+        gid = raw.get("kibana.alert.group.id")
+        if isinstance(gid, str) and gid:
+            return gid
+        kib = raw.get("kibana")
+        if isinstance(kib, dict):
+            alert = kib.get("alert")
+            if isinstance(alert, dict):
+                group = alert.get("group")
+                if isinstance(group, dict) and group.get("id"):
+                    return group["id"]
+        return None
 
     @classmethod
     def _classify_kill(
@@ -579,7 +666,38 @@ class ElasticEdrAnalyzer(BaseAnalyzer):
         exit_code = exec_logs.get("exit_code")
         if exit_code in (0, None):
             return False
-        return bool(alerts)
+        return any(cls._alert_shows_process_prevention(a) for a in (alerts or []))
+
+    @staticmethod
+    def _alert_shows_process_prevention(alert) -> bool:
+        """True only when the alert carries evidence the EDR acted on the
+        process (response action or denied execution). Detect-only rule
+        alerts — including generic termination/deletion sequences — cannot
+        justify labeling a crash as "killed by EDR"."""
+        if hasattr(alert, "to_dict"):
+            alert = alert.to_dict()
+        if not isinstance(alert, dict):
+            return False
+        details = alert.get("details") or {}
+        for response in details.get("responses") or []:
+            if not isinstance(response, dict):
+                continue
+            action = str(response.get("action") or "").lower()
+            if action in _KILL_RESPONSE_ACTIONS:
+                return True
+        raw = alert.get("raw") or {}
+        event = raw.get("event") or {}
+        types = event.get("type") or []
+        if isinstance(types, str):
+            types = [types]
+        types = {str(t).lower() for t in types}
+        if not ({"denied", "denial"} & types):
+            return False
+        action = event.get("action") or details.get("event_action") or ""
+        if isinstance(action, str):
+            action = [action]
+        actions = {str(a).lower() for a in action or []}
+        return "execution" in actions
 
     def _success_result(
         self,
@@ -597,7 +715,7 @@ class ElasticEdrAnalyzer(BaseAnalyzer):
         # Phase 2 has alerts in hand — feed them in so the .dll-via-rundll32
         # case can confirm killed_by_edr only when alerts back it up.
         killed_by_edr = self._classify_kill(
-            exec_logs, filename=file_name, alerts=alerts,
+            exec_logs, filename=file_name, alerts=alert_dicts,
         )
         # Surface "killed_by_edr" as the user-facing exec_status when we
         # have evidence — the raw "exited" label is technically right but
