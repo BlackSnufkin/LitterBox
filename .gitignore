@@ -65,6 +65,8 @@ CLAUDE.md
 .DS_Store
 Thumbs.db
 desktop.ini
+*.diff
+*.patch
 
 # Local logs / scratch
 *.log
@@ -78,3 +80,8 @@ desktop.ini
 /Whiskers/dist/
 /Whiskers/release/
 /release-notes.md
+
+# ============================================================
+# Docker
+# ============================================================
+oem/
