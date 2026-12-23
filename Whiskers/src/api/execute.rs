@@ -109,11 +109,14 @@ pub async fn exec(
     // should have called kill, but if it didn't, don't leave orphans).
     take_previous_run_for_cleanup(&state).await;
 
-    // Spawn the payload. Windows can't directly exec a `.dll` — those need
-    // to go through `rundll32.exe <dll>,<entry-point> [args...]`. The
-    // entry point is required and comes from `executable_args`; if it's
-    // missing we bail with a clear error instead of letting Windows
-    // return ERROR_BAD_EXE_FORMAT.
+    // Spawn the payload. Windows can't exec a `.dll` directly. Don't use
+    // rundll32.exe for this: when the EDR denies the image load, rundll32
+    // pops a modal "RunDLL / There was a problem starting ..." dialog and
+    // stays alive until someone clicks OK, hanging the entire run. Instead
+    // re-exec Whiskers with its hidden `--load-dll` mode, which calls
+    // LoadLibraryW/GetProcAddress directly and exits with an error instead
+    // of opening a dialog. The entry point is required and comes from
+    // `executable_args`; if it's missing we bail with a clear error.
     let is_dll = file_path
         .extension()
         .and_then(|s| s.to_str())
@@ -134,16 +137,29 @@ pub async fn exec(
                 ),
             })));
         }
-        // Split the args: the first token is the export name (becomes
-        // `<dll>,<export>`), everything after is forwarded to rundll32.
+        // Split the args: the first token is the export name, everything
+        // after is forwarded as the ANSI command line argument the
+        // classic rundll32 entry-point signature expects.
         let mut tokens = executable_args.split_whitespace();
         let entry = tokens.next().unwrap();   // checked non-empty above
-        let rest: Vec<&str> = tokens.collect();
-        let dll_target = format!("{},{}", file_path.display(), entry);
-        tracing::info!(dll = %file_path.display(), entry, "Spawning DLL via rundll32");
-        let mut c = Command::new("rundll32.exe");
-        c.arg(dll_target);
-        for r in rest { c.arg(r); }
+        let cmdline = tokens.collect::<Vec<&str>>().join(" ");
+        let loader = std::env::current_exe().map_err(|err| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ExecResponse {
+                    status: "error",
+                    pid: None,
+                    message: Some(format!("Failed to locate Whiskers executable: {err}")),
+                }),
+            )
+        })?;
+        tracing::info!(dll = %file_path.display(), entry, "Spawning DLL via built-in loader");
+        let mut c = Command::new(loader);
+        c.arg("--load-dll").arg(&file_path);
+        c.arg("--load-entry").arg(entry);
+        if !cmdline.is_empty() {
+            c.arg("--load-cmdline").arg(&cmdline);
+        }
         c
     } else {
         let mut c = Command::new(&file_path);

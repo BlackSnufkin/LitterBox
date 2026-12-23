@@ -118,7 +118,7 @@
                 <div>
                     <label for="allAnalysisArgs" class="lb-eyebrow" style="display: block; margin-bottom: 6px;">Command-line Arguments</label>
                     <input type="text" id="allAnalysisArgs" placeholder="Enter arguments separated by spaces" class="lb-input lb-mono"/>
-                    <p class="lb-muted" style="margin-top: 6px; font-size: 12px;">Shared across the dynamic + EDR runs. <span class="lb-strong">For DLL files</span> the first argument is the exported entry point (e.g. <span class="lb-mono">DllMain</span>) — passed to <span class="lb-mono">rundll32.exe</span> on both sides.</p>
+                    <p class="lb-muted" style="margin-top: 6px; font-size: 12px;">Shared across the dynamic + EDR runs. <span class="lb-strong">For DLL files</span> the first argument is the exported entry point (e.g. <span class="lb-mono">DllMain</span>).</p>
                 </div>
                 <button type="button" onclick="selectAnalysisType('all')" class="lb-mode-cta">
                     Run All
@@ -161,7 +161,7 @@
                 <div id="argsInputContainer">
                     <label for="analysisArgs" class="lb-eyebrow" style="display: block; margin-bottom: 6px;">Command-line Arguments</label>
                     <input type="text" id="analysisArgs" placeholder="Enter arguments separated by spaces" class="lb-input lb-mono"/>
-                    <p class="lb-muted" style="margin-top: 6px; font-size: 12px;">Arguments passed to the payload at execution time. <span class="lb-strong">For DLL files</span> the first argument is the exported entry point (e.g. <span class="lb-mono">DllMain</span>) — passed to <span class="lb-mono">rundll32.exe</span>.</p>
+                    <p class="lb-muted" style="margin-top: 6px; font-size: 12px;">Arguments passed to the payload at execution time. <span class="lb-strong">For DLL files</span> the first argument is the exported entry point (e.g. <span class="lb-mono">DllMain</span>).</p>
                 </div>
                 <button type="button" onclick="selectAnalysisType('dynamic')" class="lb-mode-cta">
                     Run Dynamic Scan
@@ -185,7 +185,7 @@
                     <label for="edrArgs-{{ profile.name }}" class="lb-eyebrow" style="display: block; margin-bottom: 6px;">Command-line Arguments</label>
                     <input type="text" id="edrArgs-{{ profile.name }}" data-edr-args="{{ profile.name }}"
                            placeholder="Enter arguments separated by spaces" class="lb-input lb-mono"/>
-                    <p class="lb-muted" style="margin-top: 6px; font-size: 12px;">Forwarded to the spawned process on the EDR VM. <span class="lb-strong">For DLL files</span> the first argument is the exported entry point (e.g. <span class="lb-mono">DllMain</span>) — passed to <span class="lb-mono">rundll32.exe</span>.</p>
+                    <p class="lb-muted" style="margin-top: 6px; font-size: 12px;">Forwarded to the spawned process on the EDR VM. <span class="lb-strong">For DLL files</span> the first argument is the exported entry point (e.g. <span class="lb-mono">DllMain</span>).</p>
                 </div>
                 <button type="button" onclick="selectAnalysisType('edr:{{ profile.name }}')" class="lb-mode-cta">
                     Run with {{ profile.display_name }}

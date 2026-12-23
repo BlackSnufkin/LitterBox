@@ -235,7 +235,7 @@ def analyze_edr(profile, target):
     # Pull cmd args from the POST body (validated/sanitized like the
     # dynamic-analysis route does) and join into the single string
     # AgentClient.exec expects. For DLL targets the first token is the
-    # exported entry point — Whiskers wraps with rundll32 server-side.
+    # exported entry point — Whiskers invokes it via its built-in DLL loader.
     cmd_args = _extract_and_validate_args(request, app.logger)
     executable_args = ' '.join(cmd_args) if cmd_args else None
 
