@@ -1229,6 +1229,11 @@
       {% set re_net = re_findings.network_activity if re_findings else [] %}
       {% set re_files = re_findings.file_operations if re_findings else [] %}
       {% set re_audit = re_findings.audit_api_calls if re_findings else [] %}
+      {% set re_etwti = re_findings.etwti_events if re_findings else [] %}
+      {% set re_kernel = re_findings.kernel_events if re_findings else [] %}
+      {% set re_hooks = re_findings.api_hooks if re_findings else [] %}
+      {% set re_sources = re_findings.sources if re_findings else [] %}
+      {% set re_etwti_actions = (re_summary.etwti_by_action if re_summary else {}) or {} %}
       {% set threat_signals = ['threatfound','threatdetect','detectionadded','malwarefound','protectionalert','detected'] %}
       {% set ns = namespace(threat_hit=false) %}
       {% for d in re_defender %}{% if d.verdict or d.event %}{% set evt = (d.event or '')|lower %}{% for s in threat_signals %}{% if s in evt %}{% set ns.threat_hit = true %}{% endif %}{% endfor %}{% if d.verdict %}{% set ns.threat_hit = true %}{% endif %}{% endif %}{% endfor %}
@@ -1251,11 +1256,145 @@
                 {{ re_summary.total_network_activity or 0 }} net ·
                 {{ re_summary.total_file_operations or 0 }} files ·
                 {{ re_summary.total_audit_api_calls or 0 }} audit-API
+                {% if re_summary.total_etwti_events %} · {{ re_summary.total_etwti_events }} ETW-TI{% endif %}
+                {% if re_summary.total_kernel_events %} · {{ re_summary.total_kernel_events }} kernel{% endif %}
+                {% if re_summary.total_api_hooks %} · {{ re_summary.total_api_hooks }} hooks{% endif %}
               {% else %}
                 No telemetry recorded
               {% endif %}
             </span>
           </div>
+
+          {% if re_sources %}
+            <div class="muted" style="font-size: 12px; margin-top: 4px;">Telemetry sources: {{ re_sources|join(' · ') }}</div>
+          {% endif %}
+
+          {% if re_etwti %}
+            <h4 class="subsection-title mt-12">ETW-TI ({{ re_etwti|length }})</h4>
+            {% if re_etwti_actions %}
+              <div class="muted" style="font-size: 12px; margin-bottom: 6px;">
+                {% for action, count in re_etwti_actions.items() %}{{ action }} ({{ count }}){% if not loop.last %} · {% endif %}{% endfor %}
+              </div>
+            {% endif %}
+            <table class="report-table">
+              <thead><tr><th>Operation</th><th>Caller PID/TID</th><th>Target PID</th><th>Source</th><th>Address</th><th>Size</th><th>Protect</th><th>Status</th></tr></thead>
+              <tbody>
+                {% for e in re_etwti[:25] %}
+                  <tr>
+                    <td class="mono">{{ e.action or e.event or '—' }}</td>
+                    <td class="mono muted">{{ e.calling_pid if e.calling_pid is not none else '—' }} / {{ e.calling_tid if e.calling_tid is not none else '—' }}</td>
+                    <td class="mono">{{ e.target_pid if e.target_pid is not none else '—' }}</td>
+                    <td class="mono muted">{{ (e.source_process or '—')|truncate(60, true) }}</td>
+                    <td class="mono muted">{% if e.base_address is not none %}0x{{ '%x'|format(e.base_address|int) }}{% else %}—{% endif %}</td>
+                    <td class="mono muted">{{ e.region_size if e.region_size is not none else '—' }}</td>
+                    <td class="mono muted">{% if e.protection is string %}{{ e.protection }}{% elif e.protection is not none %}0x{{ '%x'|format(e.protection|int) }}{% else %}—{% endif %}</td>
+                    <td class="mono muted">{% if e.operation_status is string %}{{ e.operation_status }}{% elif e.operation_status is not none %}0x{{ '%x'|format(e.operation_status|int) }}{% else %}—{% endif %}</td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+            {% if re_etwti|length > 25 %}
+              <details class="report-more">
+                <summary>… and {{ re_etwti|length - 25 }} more (click to expand)</summary>
+                <table class="report-table">
+                  <thead><tr><th>Operation</th><th>Caller PID/TID</th><th>Target PID</th><th>Source</th><th>Address</th><th>Size</th><th>Protect</th><th>Status</th></tr></thead>
+                  <tbody>
+                    {% for e in re_etwti[25:125] %}
+                      <tr>
+                        <td class="mono">{{ e.action or e.event or '—' }}</td>
+                        <td class="mono muted">{{ e.calling_pid if e.calling_pid is not none else '—' }} / {{ e.calling_tid if e.calling_tid is not none else '—' }}</td>
+                        <td class="mono">{{ e.target_pid if e.target_pid is not none else '—' }}</td>
+                        <td class="mono muted">{{ (e.source_process or '—')|truncate(60, true) }}</td>
+                        <td class="mono muted">{% if e.base_address is not none %}0x{{ '%x'|format(e.base_address|int) }}{% else %}—{% endif %}</td>
+                        <td class="mono muted">{{ e.region_size if e.region_size is not none else '—' }}</td>
+                        <td class="mono muted">{% if e.protection is string %}{{ e.protection }}{% elif e.protection is not none %}0x{{ '%x'|format(e.protection|int) }}{% else %}—{% endif %}</td>
+                        <td class="mono muted">{% if e.operation_status is string %}{{ e.operation_status }}{% elif e.operation_status is not none %}0x{{ '%x'|format(e.operation_status|int) }}{% else %}—{% endif %}</td>
+                      </tr>
+                    {% endfor %}
+                  </tbody>
+                </table>
+                {% if re_etwti|length > 125 %}<div class="muted" style="font-size: 12px; padding: 6px 0; font-style: italic;">… {{ re_etwti|length - 125 }} more events in the saved JSON.</div>{% endif %}
+              </details>
+            {% endif %}
+          {% endif %}
+
+          {% if re_kernel %}
+            <h4 class="subsection-title mt-12">Kernel Callbacks ({{ re_kernel|length }})</h4>
+            <table class="report-table">
+              <thead><tr><th>Callback</th><th>PID</th><th>Parent PID</th><th>Object</th><th>Thread</th></tr></thead>
+              <tbody>
+                {% for k in re_kernel[:25] %}
+                  <tr>
+                    <td class="mono">{{ k.func or '—' }}</td>
+                    <td class="mono">{{ k.pid if k.pid is not none else '—' }}</td>
+                    <td class="mono muted">{{ k.ppid if k.ppid is not none else (k.krn_pid if k.krn_pid is not none else '—') }}</td>
+                    <td class="mono muted">{{ (k.object or '—')|truncate(80, true) }}</td>
+                    <td class="mono muted">{{ k.thread_id if k.thread_id is not none else '—' }}</td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+            {% if re_kernel|length > 25 %}
+              <details class="report-more">
+                <summary>… and {{ re_kernel|length - 25 }} more (click to expand)</summary>
+                <table class="report-table">
+                  <thead><tr><th>Callback</th><th>PID</th><th>Parent PID</th><th>Object</th><th>Thread</th></tr></thead>
+                  <tbody>
+                    {% for k in re_kernel[25:125] %}
+                      <tr>
+                        <td class="mono">{{ k.func or '—' }}</td>
+                        <td class="mono">{{ k.pid if k.pid is not none else '—' }}</td>
+                        <td class="mono muted">{{ k.ppid if k.ppid is not none else (k.krn_pid if k.krn_pid is not none else '—') }}</td>
+                        <td class="mono muted">{{ (k.object or '—')|truncate(80, true) }}</td>
+                        <td class="mono muted">{{ k.thread_id if k.thread_id is not none else '—' }}</td>
+                      </tr>
+                    {% endfor %}
+                  </tbody>
+                </table>
+                {% if re_kernel|length > 125 %}<div class="muted" style="font-size: 12px; padding: 6px 0; font-style: italic;">… {{ re_kernel|length - 125 }} more events in the saved JSON.</div>{% endif %}
+              </details>
+            {% endif %}
+          {% endif %}
+
+          {% if re_hooks %}
+            <h4 class="subsection-title mt-12">ntdll.dll API Hooks ({{ re_hooks|length }})</h4>
+            <table class="report-table">
+              <thead><tr><th>Function</th><th>PID/TID</th><th>Address</th><th>Size</th><th>Protect</th><th>Return</th></tr></thead>
+              <tbody>
+                {% for h in re_hooks[:25] %}
+                  <tr>
+                    <td class="mono">{{ h.func or '—' }}</td>
+                    <td class="mono muted">{{ h.pid if h.pid is not none else '—' }} / {{ h.tid if h.tid is not none else '—' }}</td>
+                    <td class="mono muted">{% if h.addr is not none %}0x{{ '%x'|format(h.addr|int) }}{% else %}—{% endif %}</td>
+                    <td class="mono muted">{{ h.size if h.size is not none else '—' }}</td>
+                    <td class="mono muted">{{ h.protect or '—' }}</td>
+                    <td class="mono muted">{% if h.return is not none %}0x{{ '%x'|format(h.return|int) }}{% else %}—{% endif %}</td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+            {% if re_hooks|length > 25 %}
+              <details class="report-more">
+                <summary>… and {{ re_hooks|length - 25 }} more (click to expand)</summary>
+                <table class="report-table">
+                  <thead><tr><th>Function</th><th>PID/TID</th><th>Address</th><th>Size</th><th>Protect</th><th>Return</th></tr></thead>
+                  <tbody>
+                    {% for h in re_hooks[25:125] %}
+                      <tr>
+                        <td class="mono">{{ h.func or '—' }}</td>
+                        <td class="mono muted">{{ h.pid if h.pid is not none else '—' }} / {{ h.tid if h.tid is not none else '—' }}</td>
+                        <td class="mono muted">{% if h.addr is not none %}0x{{ '%x'|format(h.addr|int) }}{% else %}—{% endif %}</td>
+                        <td class="mono muted">{{ h.size if h.size is not none else '—' }}</td>
+                        <td class="mono muted">{{ h.protect or '—' }}</td>
+                        <td class="mono muted">{% if h.return is not none %}0x{{ '%x'|format(h.return|int) }}{% else %}—{% endif %}</td>
+                      </tr>
+                    {% endfor %}
+                  </tbody>
+                </table>
+                {% if re_hooks|length > 125 %}<div class="muted" style="font-size: 12px; padding: 6px 0; font-style: italic;">… {{ re_hooks|length - 125 }} more events in the saved JSON.</div>{% endif %}
+              </details>
+            {% endif %}
+          {% endif %}
 
           {% if re_defender %}
             <h4 class="subsection-title mt-12">Defender Events ({{ re_defender|length }})</h4>

@@ -65,7 +65,10 @@ function Set-DefenderExclusions {
     
     try {
         Add-MpPreference -ExclusionPath $Script:Config.InstallDir -ErrorAction Stop
-        Write-Log "Windows Defender exclusions applied for: $($Script:Config.InstallDir)" "SUCCESS"
+        # RedEdr hard-codes C:\RedEdr (junction to the scanner dir) and is
+        # deleted on sight by Defender otherwise.
+        Add-MpPreference -ExclusionPath 'C:\RedEdr' -ErrorAction SilentlyContinue
+        Write-Log "Windows Defender exclusions applied for: $($Script:Config.InstallDir) and C:\RedEdr" "SUCCESS"
         
         Set-MpPreference -SubmitSamplesConsent 2 -ErrorAction SilentlyContinue
         Set-MpPreference -MAPSReporting 0 -ErrorAction SilentlyContinue
@@ -354,24 +357,79 @@ function Setup-AutoStart {
     }
 }
 
-function Start-LitterBox {
-    Write-Log "Starting LitterBox platform..." "SUCCESS"
-    
-    Set-Location $Script:Config.InstallDir
+function Install-RedEdrRuntime {
+    # RedEdr hard-codes C:\RedEdr for the PPL service, ELAM/kernel drivers,
+    # injected DLL, web assets and C:\RedEdr\Data. Point it at the scanner
+    # directory instead of duplicating the binaries.
+    $target = Join-Path $Script:Config.InstallDir 'Scanners\RedEdr'
+    $link = 'C:\RedEdr'
+    if (-not (Test-Path $target)) {
+        Write-Log "RedEdr scanner directory not found: $target" "WARNING"
+        return
+    }
+    if (Test-Path $link) {
+        $item = Get-Item $link -Force
+        $isReparse = [bool]($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+        if (-not $isReparse) {
+            Write-Log "C:\RedEdr already exists as a directory; leaving it untouched" "WARNING"
+            return
+        }
+        & cmd /c rmdir $link | Out-Null
+    }
+    New-Item -ItemType Junction -Path $link -Target $target | Out-Null
+    Write-Log "Linked $link -> $target" "SUCCESS"
+
+    # Trust both RedEdr test certificates: RedEdrDriver.cer covers the
+    # upstream-signed ELAM driver and PPL service; RedEdrDriverPatched.cer
+    # covers the FORCE_INTEGRITY-patched kernel driver.
+    foreach ($certName in @('RedEdrDriver.cer', 'RedEdrDriverPatched.cer')) {
+        $cert = Join-Path $target $certName
+        if (-not (Test-Path $cert)) {
+            Write-Log "$certName not found at $cert" "WARNING"
+            continue
+        }
+        try {
+            Import-Certificate -FilePath $cert -CertStoreLocation 'Cert:\LocalMachine\Root' | Out-Null
+            Import-Certificate -FilePath $cert -CertStoreLocation 'Cert:\LocalMachine\TrustedPublisher' | Out-Null
+            Write-Log "Imported $certName into Root and TrustedPublisher" "SUCCESS"
+        }
+        catch {
+            Write-Log "Failed to import $certName`: $($_.Exception.Message)" "WARNING"
+        }
+    }
+}
+
+function Enable-RedEdrTestSigning {
+    # --etwti/--kernel load self-signed kernel components. Without
+    # test-signing (and with Secure Boot on) RedEdr aborts before its ETW
+    # reader starts, so LitterBox would never see the readiness marker.
+    Write-Log "Enabling Windows test-signing for RedEdr kernel components"
+    & bcdedit /set testsigning on | Out-Null
+    & bcdedit /set "{bootmgr}" testsigning on | Out-Null
+    & bcdedit /set "{current}" testsigning on | Out-Null
+    & bcdedit /set hypervisorlaunchtype off | Out-Null
+
+    $bcd = (& bcdedit /enum "{current}" 2>&1 | Out-String)
+    if ($bcd -match 'testsigning\s+Yes') {
+        Write-Log "Test-signing is enabled (active after reboot)" "SUCCESS"
+    }
+    else {
+        Write-Log "Could not confirm test-signing in bcdedit output" "WARNING"
+    }
+
     try {
-        Start-Process -FilePath "$($Script:Config.InstallDir)\litterox.bat" -WindowStyle Normal
-        
-        Write-Log "LitterBox setup completed successfully!" "SUCCESS"
-        Write-Log "Installation directory: $($Script:Config.InstallDir)" "SUCCESS"
-        Write-Log "Web interface: http://localhost:$($Script:Config.WebPort)" "SUCCESS"
-        Write-Log "MCP interface: http://localhost:$($Script:Config.MCPPort)" "SUCCESS"
-        Write-Log "Desktop shortcut created" "SUCCESS"
-        Write-Log "Windows Defender exclusions applied" "SUCCESS"
-        Write-Log "LitterBox is now running!" "SUCCESS"
+        if (Confirm-SecureBootUEFI -ErrorAction Stop) {
+            Write-Log "Secure Boot is ON: disable it in the VM firmware or RedEdr kernel modes will fail" "WARNING"
+        }
     }
     catch {
-        Write-Log "Failed to start LitterBox: $($_.Exception.Message)" "ERROR"
+        # Legacy BIOS or cmdlet unavailable: nothing to check.
     }
+}
+
+function Restart-ForTestSigning {
+    Write-Log "Rebooting in 20 seconds to activate test-signing; LitterBox auto-starts afterwards" "SUCCESS"
+    & shutdown.exe /r /t 20 /c "Activating RedEdr test-signing for ETW-TI/kernel modes" | Out-Null
 }
 
 
@@ -385,10 +443,12 @@ try {
     Install-Dependencies
     Prep-SandBox
     Install-LitterBox
+    Install-RedEdrRuntime
     Configure-Firewall
     Create-StartupFiles
     Setup-AutoStart
-    Start-LitterBox
+    Enable-RedEdrTestSigning
+    Restart-ForTestSigning
     Write-Log "=== LitterBox Setup Completed Successfully ===" "SUCCESS"
 }
 catch {

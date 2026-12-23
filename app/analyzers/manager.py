@@ -318,10 +318,10 @@ class AnalysisManager:
     def _initialize_rededr(self, target: str, results: dict):
         """Initialize RedEdr if enabled.
 
-        Blocks until RedEdr logs that all ETW providers are attached
-        (typically 1-3s). No timeout — failure surfaces as a quick subprocess
-        exit, which the reader thread also unblocks on. Callers that want a
-        hard deadline get it from the surrounding analysis-pipeline timeout.
+        Blocks until RedEdr logs that all providers are attached. ETW-only
+        startup is typically 1-3s; the first --etwti run also provisions the
+        PPL service. `analysis.dynamic.rededr.startup_timeout` (default 120s)
+        bounds the wait and surfaces a diagnostic instead of hanging.
         """
         rededr_config = self.config['analysis']['dynamic'].get('rededr', {})
         if not rededr_config.get('enabled'):
@@ -344,19 +344,26 @@ class AnalysisManager:
                 return None
 
             ready_start = time.monotonic()
-            rededr.wait_for_ready()
+            timeout = rededr_config.get('startup_timeout', 120)
+            signaled = rededr.wait_for_ready(timeout=timeout)
             elapsed = time.monotonic() - ready_start
-            if rededr.is_ready():
+            if signaled and rededr.is_ready():
                 self.logger.debug(
-                    f"RedEdr ready in {elapsed:.2f}s (ETW providers attached)"
+                    f"RedEdr ready in {elapsed:.2f}s (all requested sources attached)"
                 )
                 return rededr
 
-            # Reader thread unblocked because RedEdr exited before signaling
-            # readiness. Capture whatever output we collected for diagnostics.
-            self.logger.error(
-                f"RedEdr exited after {elapsed:.2f}s without signaling readiness"
-            )
+            # Either the reader thread unblocked because RedEdr exited before
+            # signaling readiness, the startup timeout elapsed, or RedEdr
+            # logged a fatal subsystem failure. Capture whatever output we
+            # collected for diagnostics.
+            if getattr(rededr, 'startup_error', None):
+                reason = f"RedEdr startup failed: {rededr.startup_error}"
+            elif signaled:
+                reason = f"RedEdr exited after {elapsed:.2f}s without signaling readiness"
+            else:
+                reason = f"RedEdr did not signal readiness within {timeout}s"
+            self.logger.error(reason)
             try:
                 rededr.cleanup()
             except Exception:
@@ -364,7 +371,7 @@ class AnalysisManager:
             tail = '\n'.join(rededr.collected_output[-20:]) if rededr.collected_output else ''
             results['rededr'] = {
                 'status': 'error',
-                'error': 'RedEdr exited before ETW providers attached',
+                'error': reason,
                 'last_output': tail,
             }
             return None

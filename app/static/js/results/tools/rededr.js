@@ -41,6 +41,22 @@ function formatEtwTime(value) {
     return `${hh}:${mm}:${ss}.${ms}`;
 }
 
+// Numeric value → 0x...; non-numeric / missing → em dash.
+function hexAddr(value) {
+    if (value === null || value === undefined || value === '') return '—';
+    const n = Number(value);
+    if (!Number.isFinite(n)) return String(value);
+    return '0x' + n.toString(16);
+}
+
+// Kernel device path / quoted image name → bare filename.
+function shortName(path) {
+    if (!path) return '—';
+    const cleaned = String(path).replace(/^"+|"+$/g, '');
+    const parts = cleaned.split('\\');
+    return parts[parts.length - 1] || cleaned;
+}
+
 export default {
     id: 'rededr',
     elementId: 'redEdrResults',
@@ -48,7 +64,11 @@ export default {
 
     render(results, ctx) {
         if (results.status === 'error') {
-            ctx.element.innerHTML = errorPanel(results.error, results.error_details);
+            // Readiness failures (driver refused to load, PPL service did not
+            // start) carry the tail of RedEdr's log in results.last_output.
+            const details = results.error_details ||
+                (results.last_output ? { last_output: results.last_output } : null);
+            ctx.element.innerHTML = errorPanel(results.error, details);
             return;
         }
 
@@ -56,7 +76,10 @@ export default {
         const isEmpty = !findings.process_info?.pid &&
                         !findings.loaded_dlls?.length &&
                         !findings.threads?.length &&
-                        !findings.image_loads?.length;
+                        !findings.image_loads?.length &&
+                        !findings.etwti_events?.length &&
+                        !findings.kernel_events?.length &&
+                        !findings.api_hooks?.length;
 
         const isPidScan = window.location.pathname.match(/\/analyze\/dynamic\/\d+$/);
 
@@ -81,6 +104,11 @@ export default {
         const networkActivity = findings.network_activity || [];
         const auditApi = findings.audit_api_calls || [];
         const defenderEvents = findings.defender_events || [];
+        const etwtiEvents = findings.etwti_events || [];
+        const kernelEvents = findings.kernel_events || [];
+        const apiHooks = findings.api_hooks || [];
+        const sources = findings.sources || [];
+        const etwtiByAction = summary.etwti_by_action || {};
         const defenderThreats  = defenderEvents.filter(e => e.category === 'threat');
         const defenderScans    = defenderEvents.filter(e => e.category === 'scan');
         const defenderInternal = defenderEvents.filter(e => e.category === 'internal');
@@ -94,8 +122,11 @@ export default {
             { label: 'Threads',         value: summary.total_threads || 0,            severity: 'info' },
             { label: 'Network',         value: summary.total_network_activity || 0,   severity: networkActivity.length > 0 ? 'medium' : 'info' },
             { label: 'File Ops',        value: summary.total_file_operations || 0,    severity: 'info' },
-            { label: 'Audit API',       value: summary.total_audit_api_calls || 0,    severity: auditApi.length > 0 ? 'medium' : 'info' },
-            { label: 'Defender',        value: summary.total_defender_events || 0,    severity: hasThreatVerdict ? 'critical' : (defenderScans.length > 0 ? 'medium' : 'info') },
+            { label: 'Audit API',       value: summary.total_audit_api_calls || 0, severity: auditApi.length > 0 ? 'medium' : 'info' },
+            { label: 'ETW-TI',          value: summary.total_etwti_events || 0,    severity: etwtiEvents.length > 0 ? 'medium' : 'info' },
+            { label: 'Kernel',          value: summary.total_kernel_events || 0,   severity: 'info' },
+            { label: 'API Hooks',       value: summary.total_api_hooks || 0,       severity: 'info' },
+            { label: 'Defender',        value: summary.total_defender_events || 0, severity: hasThreatVerdict ? 'critical' : (defenderScans.length > 0 ? 'medium' : 'info') },
         ]);
 
         let html = '';
@@ -117,6 +148,7 @@ export default {
                         ['Working Directory', proc.working_dir],
                         ['Process ID',        proc.pid],
                         ['Image Path',        proc.image_path],
+                        ['Telemetry Sources', sources.length ? sources.join(' · ') : '—'],
                     ], 2)}
                 </div>
             </div>
@@ -276,6 +308,7 @@ export default {
                 'Microsoft-Windows-Kernel-File',
                 'Microsoft-Windows-Kernel-Network',
                 'Microsoft-Windows-Kernel-Audit-API-Calls',
+                'Microsoft-Windows-Threat-Intelligence',
                 'Microsoft-Antimalware-Engine',
             ]);
             const missingProviders = [...knownProviders].filter(p => !(p in providerCounts));
@@ -291,8 +324,10 @@ export default {
                             Per-provider event counts. A subscribed provider with <code>0</code>
                             events usually means ETW delivered events but RedEdr filtered them
                             out (e.g. Kernel-Network often attributes outbound TCP to System
-                            or svchost, not the payload PID). Reliable capture for those
-                            categories requires RedEdr's <code>--hook</code> kernel-driver path.
+                            or svchost, not the payload PID). A missing
+                            <code>Microsoft-Windows-Threat-Intelligence</code> row means the
+                            PPL service never attached — verify test-signing is active and
+                            check the RedEdrPplService event log.
                         </p>
                         <table class="lb-table">
                             <thead><tr><th>Provider</th><th>Events delivered</th></tr></thead>
@@ -331,6 +366,9 @@ export default {
                     ${tabBtn('network', 'Network', networkActivity.length, false)}
                     ${tabBtn('fileops', 'File Ops', fileOps.length, false)}
                     ${tabBtn('auditapi', 'Audit API', auditApi.length, false)}
+                    ${tabBtn('etwti', 'ETW-TI', etwtiEvents.length, false)}
+                    ${tabBtn('kernel', 'Kernel', kernelEvents.length, false)}
+                    ${tabBtn('hooks', 'API Hooks', apiHooks.length, false)}
                 </div>
 
                 <div id="dlls-tab" class="tab-content">
@@ -465,6 +503,82 @@ export default {
                                     `).join('')}
                                 </tbody>
                             </table>`}
+                    </div>
+                </div>
+
+                <div id="etwti-tab" class="tab-content hidden">
+                    <div class="lb-panel-body">
+                        ${etwtiEvents.length === 0
+                            ? '<div class="lb-muted" style="padding: 8px 0; font-size: 12px;">No ETW-TI events observed. Check the Diagnostics panel: a missing Microsoft-Windows-Threat-Intelligence entry means the PPL service did not attach.</div>'
+                            : `<div class="lb-muted" style="font-size: 12px; margin-bottom: 10px;">
+                                ${Object.entries(etwtiByAction).map(([action, count]) => `${escapeHtml(action)} (${count})`).join(' · ')}
+                               </div>
+                               <table class="lb-table">
+                                <thead><tr><th>Operation</th><th>Caller PID/TID</th><th>Target PID</th><th>Source</th><th>Address</th><th>Size</th><th>Protect</th><th>Status</th><th>Time</th></tr></thead>
+                                <tbody>
+                                    ${etwtiEvents.slice(0, 100).map(e => `
+                                        <tr>
+                                            <td class="lb-mono lb-strong">${escapeHtml(e.action || e.event || '—')}</td>
+                                            <td class="lb-mono lb-muted">${escapeHtml(String(e.calling_pid ?? '—'))} / ${escapeHtml(String(e.calling_tid ?? '—'))}</td>
+                                            <td class="lb-mono">${escapeHtml(String(e.target_pid ?? '—'))}</td>
+                                            <td class="lb-mono lb-muted" style="word-break: break-all;">${escapeHtml(shortName(e.source_process))}</td>
+                                            <td class="lb-mono lb-muted">${escapeHtml(hexAddr(e.base_address))}</td>
+                                            <td class="lb-mono lb-muted">${e.region_size != null ? formatBytes(Number(e.region_size) || 0) : '—'}</td>
+                                            <td class="lb-mono lb-muted">${escapeHtml(hexAddr(e.protection))}</td>
+                                            <td class="lb-mono lb-muted">${e.operation_status != null ? escapeHtml(hexAddr(e.operation_status)) : '—'}</td>
+                                            <td class="lb-mono lb-muted">${escapeHtml(formatEtwTime(e.time))}</td>
+                                        </tr>
+                                    `).join('')}
+                                </tbody>
+                               </table>
+                               ${etwtiEvents.length > 100 ? `<div class="lb-muted" style="font-size: 12px; padding: 6px 0; font-style: italic;">… and ${etwtiEvents.length - 100} more (see the saved JSON / raw output)</div>` : ''}`}
+                    </div>
+                </div>
+
+                <div id="kernel-tab" class="tab-content hidden">
+                    <div class="lb-panel-body">
+                        ${kernelEvents.length === 0
+                            ? '<div class="lb-muted" style="padding: 8px 0; font-size: 12px;">No kernel-callback events observed. Requires the self-signed RedEdrDriver and test-signing.</div>'
+                            : `<table class="lb-table">
+                                <thead><tr><th>Callback</th><th>PID</th><th>Parent PID</th><th>Object</th><th>Thread</th><th>Time</th></tr></thead>
+                                <tbody>
+                                    ${kernelEvents.slice(0, 200).map(k => `
+                                        <tr>
+                                            <td class="lb-mono lb-strong">${escapeHtml(k.func || '—')}</td>
+                                            <td class="lb-mono">${escapeHtml(String(k.pid ?? '—'))}</td>
+                                            <td class="lb-mono lb-muted">${escapeHtml(String(k.ppid ?? k.krn_pid ?? '—'))}</td>
+                                            <td class="lb-mono lb-muted" style="word-break: break-all;">${escapeHtml(shortName(k.object))}</td>
+                                            <td class="lb-mono lb-muted">${escapeHtml(String(k.thread_id ?? '—'))}</td>
+                                            <td class="lb-mono lb-muted">${escapeHtml(formatEtwTime(k.time))}</td>
+                                        </tr>
+                                    `).join('')}
+                                </tbody>
+                            </table>
+                            ${kernelEvents.length > 200 ? `<div class="lb-muted" style="font-size: 12px; padding: 6px 0; font-style: italic;">… and ${kernelEvents.length - 200} more</div>` : ''}`}
+                    </div>
+                </div>
+
+                <div id="hooks-tab" class="tab-content hidden">
+                    <div class="lb-panel-body">
+                        ${apiHooks.length === 0
+                            ? '<div class="lb-muted" style="padding: 8px 0; font-size: 12px;">No ntdll.dll hook events observed. Requires --hook (KAPC injection via the kernel driver).</div>'
+                            : `<table class="lb-table">
+                                <thead><tr><th>Function</th><th>PID/TID</th><th>Address</th><th>Size</th><th>Protect</th><th>Return</th><th>Time</th></tr></thead>
+                                <tbody>
+                                    ${apiHooks.slice(0, 200).map(h => `
+                                        <tr>
+                                            <td class="lb-mono lb-strong">${escapeHtml(h.func || '—')}</td>
+                                            <td class="lb-mono lb-muted">${escapeHtml(String(h.pid ?? '—'))} / ${escapeHtml(String(h.tid ?? '—'))}</td>
+                                            <td class="lb-mono lb-muted">${escapeHtml(hexAddr(h.addr))}</td>
+                                            <td class="lb-mono lb-muted">${h.size != null ? formatBytes(Number(h.size) || 0) : '—'}</td>
+                                            <td class="lb-mono lb-muted">${escapeHtml(h.protect || hexAddr(h.protect))}</td>
+                                            <td class="lb-mono lb-muted">${escapeHtml(hexAddr(h.return))}</td>
+                                            <td class="lb-mono lb-muted">${escapeHtml(formatEtwTime(h.time))}</td>
+                                        </tr>
+                                    `).join('')}
+                                </tbody>
+                            </table>
+                            ${apiHooks.length > 200 ? `<div class="lb-muted" style="font-size: 12px; padding: 6px 0; font-style: italic;">… and ${apiHooks.length - 200} more</div>` : ''}`}
                     </div>
                 </div>
             </div>
