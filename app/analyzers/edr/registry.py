@@ -118,7 +118,7 @@ def dispatch_split(
 
     `executable_args` is forwarded to the agent's exec endpoint as a
     single space-separated string. For DLL payloads the first token is
-    the exported entry point (rundll32 wraps it server-side).
+    the exported entry point (Whiskers invokes it via its hidden loader mode).
 
     Phase 2 errors are swallowed and surfaced to the callback as a
     `status: 'error'` dict — the thread never raises into nothing.

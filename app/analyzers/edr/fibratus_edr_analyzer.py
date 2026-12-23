@@ -318,13 +318,14 @@ class FibratusEdrAnalyzer(BaseAnalyzer):
                 "_final": True,
             }
 
-        self._wait_for_exit(self.profile.exec_timeout_seconds)
+        still_running = self._wait_for_exit(self.profile.exec_timeout_seconds)
         exec_end = datetime.now(timezone.utc)
 
-        try:
-            self.agent.kill()
-        except (AgentUnreachable, AgentError) as exc:
-            logger.warning("kill request failed (non-fatal): %s", exc)
+        if still_running:
+            try:
+                self.agent.kill()
+            except (AgentUnreachable, AgentError) as exc:
+                logger.warning("kill request failed (non-fatal): %s", exc)
 
         try:
             exec_logs = self.agent.get_execution_logs()
@@ -485,7 +486,7 @@ class FibratusEdrAnalyzer(BaseAnalyzer):
 
     # ---- helpers --------------------------------------------------------
 
-    def _wait_for_exit(self, timeout_seconds: int) -> None:
+    def _wait_for_exit(self, timeout_seconds: int) -> bool:
         deadline = time.monotonic() + timeout_seconds
         poll_interval = 1.0
         while time.monotonic() < deadline:
@@ -496,8 +497,9 @@ class FibratusEdrAnalyzer(BaseAnalyzer):
                 continue
             status = (logs.get("status") or "").lower()
             if status and status != "running":
-                return
+                return False
             time.sleep(poll_interval)
+        return True
 
     @classmethod
     def _classify_kill(
@@ -507,18 +509,10 @@ class FibratusEdrAnalyzer(BaseAnalyzer):
         filename: Optional[str] = None,
         alerts: Optional[list] = None,
     ) -> bool:
-        """Same heuristic the Elastic analyzer uses: agent didn't issue
-        the kill AND exit_code is non-zero AND we have alert evidence.
-        Fibratus is detect-only (no preventive action) so a non-zero
-        exit without a Fibratus alert is overwhelmingly a self-inflicted
-        crash, not an EDR kill."""
-        raw_status = (exec_logs.get("status") or "").lower()
-        if raw_status == "killed":
-            return False
-        exit_code = exec_logs.get("exit_code")
-        if exit_code in (0, None):
-            return False
-        return bool(alerts)
+        """Fibratus is detection-only: rule matches never terminate a
+        process, so an alert plus a non-zero exit is not evidence the EDR
+        killed it. A crashed payload stays a plain nonzero exit."""
+        return False
 
     # ---- result builders -----------------------------------------------
 

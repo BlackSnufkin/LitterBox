@@ -27,6 +27,15 @@ use tokio::sync::oneshot;
 use crate::file_writer;
 use crate::state::{AppState, ExecStatus, RunState};
 
+/// Delay before removing the dropped payload after process termination.
+///
+/// Elastic's prebuilt "Process Termination followed by Deletion" EQL rule
+/// correlates an unsigned executable's exit with deletion of that file
+/// within a 5s maxspan. Deleting the sample 500ms after exit made every
+/// LitterBox run look like a payload self-deletion detection even when the
+/// process merely crashed or was stopped by the orchestrator.
+const CLEANUP_DELAY_SECONDS: u64 = 10;
+
 #[derive(Serialize)]
 pub struct ExecResponse {
     pub status: &'static str,
@@ -109,11 +118,14 @@ pub async fn exec(
     // should have called kill, but if it didn't, don't leave orphans).
     take_previous_run_for_cleanup(&state).await;
 
-    // Spawn the payload. Windows can't directly exec a `.dll` — those need
-    // to go through `rundll32.exe <dll>,<entry-point> [args...]`. The
-    // entry point is required and comes from `executable_args`; if it's
-    // missing we bail with a clear error instead of letting Windows
-    // return ERROR_BAD_EXE_FORMAT.
+    // Spawn the payload. Windows can't exec a `.dll` directly. Don't use
+    // rundll32.exe for this: when the EDR denies the image load, rundll32
+    // pops a modal "RunDLL / There was a problem starting ..." dialog and
+    // stays alive until someone clicks OK, hanging the entire run. Instead
+    // re-exec Whiskers with its hidden `--load-dll` mode, which calls
+    // LoadLibraryW/GetProcAddress directly and exits with an error instead
+    // of opening a dialog. The entry point is required and comes from
+    // `executable_args`; if it's missing we bail with a clear error.
     let is_dll = file_path
         .extension()
         .and_then(|s| s.to_str())
@@ -134,16 +146,29 @@ pub async fn exec(
                 ),
             })));
         }
-        // Split the args: the first token is the export name (becomes
-        // `<dll>,<export>`), everything after is forwarded to rundll32.
+        // Split the args: the first token is the export name, everything
+        // after is forwarded as the ANSI command line argument the
+        // classic rundll32 entry-point signature expects.
         let mut tokens = executable_args.split_whitespace();
         let entry = tokens.next().unwrap();   // checked non-empty above
-        let rest: Vec<&str> = tokens.collect();
-        let dll_target = format!("{},{}", file_path.display(), entry);
-        tracing::info!(dll = %file_path.display(), entry, "Spawning DLL via rundll32");
-        let mut c = Command::new("rundll32.exe");
-        c.arg(dll_target);
-        for r in rest { c.arg(r); }
+        let cmdline = tokens.collect::<Vec<&str>>().join(" ");
+        let loader = std::env::current_exe().map_err(|err| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ExecResponse {
+                    status: "error",
+                    pid: None,
+                    message: Some(format!("Failed to locate Whiskers executable: {err}")),
+                }),
+            )
+        })?;
+        tracing::info!(dll = %file_path.display(), entry, "Spawning DLL via built-in loader");
+        let mut c = Command::new(loader);
+        c.arg("--load-dll").arg(&file_path);
+        c.arg("--load-entry").arg(entry);
+        if !cmdline.is_empty() {
+            c.arg("--load-cmdline").arg(&cmdline);
+        }
         c
     } else {
         let mut c = Command::new(&file_path);
@@ -330,7 +355,9 @@ async fn monitor_run(
                     ExecStatus::Exited
                 };
                 run.child_kill_tx = None;
-                std::mem::take(&mut run.cleanup_files)
+                // Keep paths in RunState so a delayed cleanup task can tell
+                // whether a newer run has since reused the same path.
+                run.cleanup_files.clone()
             } else {
                 Vec::new()
             }
@@ -346,17 +373,37 @@ async fn monitor_run(
         "Run finished"
     );
 
-    // Best-effort cleanup of dropped files. Brief delay so AV / handle lock
-    // releases first.
+    // Best-effort cleanup of dropped files. Wait past the EDR rule's 5s
+    // termination-to-deletion correlation window so this housekeeping
+    // doesn't masquerade as a payload detection. A newer run that reuses
+    // the same path owns cleanup for it; skip the stale path then.
     if !cleanup_files.is_empty() {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        for path in cleanup_files {
-            if let Err(err) = tokio::fs::remove_file(&path).await {
-                tracing::warn!(path = %path.display(), error = %err, "Cleanup remove failed");
-            } else {
-                tracing::info!(path = %path.display(), "Cleanup removed");
+        let cleanup_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(CLEANUP_DELAY_SECONDS)).await;
+            let superseded: Vec<PathBuf> = {
+                let run_slot = cleanup_state.run.lock().unwrap();
+                match run_slot.as_ref() {
+                    Some(run) if run.pid != pid => cleanup_files
+                        .iter()
+                        .filter(|path| run.cleanup_files.contains(path))
+                        .cloned()
+                        .collect(),
+                    _ => Vec::new(),
+                }
+            };
+            for path in cleanup_files {
+                if superseded.contains(&path) {
+                    tracing::info!(path = %path.display(), "Cleanup skipped: path owned by newer run");
+                    continue;
+                }
+                if let Err(err) = tokio::fs::remove_file(&path).await {
+                    tracing::warn!(path = %path.display(), error = %err, "Cleanup remove failed");
+                } else {
+                    tracing::info!(path = %path.display(), "Cleanup removed");
+                }
             }
-        }
+        });
     }
 }
 

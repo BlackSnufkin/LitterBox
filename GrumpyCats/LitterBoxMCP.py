@@ -352,7 +352,7 @@ def detection_summary(file_hash: str) -> str:
 
 1. **YARA matches** — for each rule that fired, name it and the string / pattern that triggered it.
 2. **Memory anomalies** — for each PE-Sieve / Moneta / Patriot / HSB indicator, identify the technique it maps to (e.g. private RWX → manual injection, modified PE header → unhooking).
-3. **Behavioral telemetry** — flag anything in the RedEdr timeline atypical for an unmodified process (notable DLL loads, child processes, IOCTL traffic).
+3. **Behavioral telemetry** — flag anything in the RedEdr timeline atypical for an unmodified process (notable DLL loads, child processes, IOCTL traffic, ETW-TI memory/section operations, kernel callbacks, ntdll API hooks).
 4. **Static signals** — entropy, packing, sensitive imports, attribution-bearing strings.
 
 Be specific: cite rule names, region addresses, API names. Do not speculate beyond the data.

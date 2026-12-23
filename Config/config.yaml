@@ -116,13 +116,27 @@ analysis:
 
     rededr:
       enabled: true
-      tool_path: ".\\Scanners\\RedEdr\\RedEdr.exe"
+      # RedEdr hard-codes C:\RedEdr for its PPL service, ELAM/kernel drivers,
+      # injected DLL, web assets and Data directory. The installer creates a
+      # directory junction C:\RedEdr -> C:\LitterBox\Scanners\RedEdr, so keep
+      # that layout (see Docker/install.ps1 and litterbox-vm/oem/install.ps1).
+      tool_path: "C:\\RedEdr\\RedEdr.exe"
       # --etw: consume Kernel-Process / -File / -Network / -Audit-API ETW providers
-      # --show: emit JSON events to stdout (otherwise only the web/file output is on)
+      # --etwti: consume Microsoft-Windows-Threat-Intelligence via the PPL service
+      #          (requires test-signing + the self-signed ELAM/kernel drivers)
+      # --kernel: kernel process/thread/image callbacks
+      # --hook is intentionally omitted: KAPC injection of RedEdrDll.dll is
+      #          unreliable and destabilises the target process.
+      # --show: emit JSON events to stdout (LitterBox parses this)
+      # --web: serve RedEdr's live UI on :8081 (also the default, made explicit)
       # --with-antimalwareengine: tap Microsoft-Antimalware-Engine ETW (Defender scan verdicts on our payload)
       # --with-defendertrace: also track msmpeng.exe events touching the target process
-      command: "{tool_path} --etw --show --with-antimalwareengine --with-defendertrace --trace {process_name}"
+      command: "{tool_path} --etw --etwti --kernel --show --web --with-antimalwareengine --with-defendertrace --trace {process_name}"
       timeout: 120
+      # Upper bound for RedEdr to attach every provider. The first --etwti run
+      # installs and starts the PPL service through the ELAM driver, which can
+      # take tens of seconds; subsequent runs attach in 1-3s.
+      startup_timeout: 120
 
 
 

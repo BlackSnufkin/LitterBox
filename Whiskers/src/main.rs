@@ -19,6 +19,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 mod agent_log;
 mod api;
+mod dll_loader;
 mod file_writer;
 mod state;
 
@@ -64,6 +65,18 @@ struct Cli {
     /// Remove the previously installed scheduled task and exit.
     #[arg(long, conflicts_with = "install")]
     uninstall: bool,
+
+    /// Hidden child mode: load the given DLL and call one export, then exit.
+    #[arg(long, hide = true)]
+    load_dll: Option<PathBuf>,
+
+    /// Export name (or #ordinal) for `--load-dll`.
+    #[arg(long, hide = true)]
+    load_entry: Option<String>,
+
+    /// Command-line string passed to the DLL export.
+    #[arg(long, hide = true, default_value = "")]
+    load_cmdline: String,
 }
 
 #[tokio::main]
@@ -84,6 +97,11 @@ async fn main() {
         .init();
 
     let cli = Cli::parse();
+
+    if let Some(dll_path) = cli.load_dll.as_deref() {
+        let entry = cli.load_entry.as_deref().unwrap_or("");
+        std::process::exit(dll_loader::run(dll_path, entry, &cli.load_cmdline));
+    }
 
     if cli.install {
         match install_scheduled_task(&cli) {

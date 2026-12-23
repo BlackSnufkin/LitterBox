@@ -183,6 +183,18 @@
                 <div class="lb-chip-name">Children</div>
                 <div class="lb-chip-count">{{ summary.total_child_processes }}</div>
             </div>
+            <div class="lb-chip">
+                <div class="lb-chip-name">ETW-TI</div>
+                <div class="lb-chip-count">{{ summary.total_etwti_events or 0 }}</div>
+            </div>
+            <div class="lb-chip">
+                <div class="lb-chip-name">Kernel</div>
+                <div class="lb-chip-count">{{ summary.total_kernel_events or 0 }}</div>
+            </div>
+            <div class="lb-chip">
+                <div class="lb-chip-name">API Hooks</div>
+                <div class="lb-chip-count">{{ summary.total_api_hooks or 0 }}</div>
+            </div>
         </div>
 
         <!-- Process metadata -->
