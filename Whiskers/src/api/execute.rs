@@ -27,6 +27,15 @@ use tokio::sync::oneshot;
 use crate::file_writer;
 use crate::state::{AppState, ExecStatus, RunState};
 
+/// Delay before removing the dropped payload after process termination.
+///
+/// Elastic's prebuilt "Process Termination followed by Deletion" EQL rule
+/// correlates an unsigned executable's exit with deletion of that file
+/// within a 5s maxspan. Deleting the sample 500ms after exit made every
+/// LitterBox run look like a payload self-deletion detection even when the
+/// process merely crashed or was stopped by the orchestrator.
+const CLEANUP_DELAY_SECONDS: u64 = 10;
+
 #[derive(Serialize)]
 pub struct ExecResponse {
     pub status: &'static str,
@@ -346,7 +355,9 @@ async fn monitor_run(
                     ExecStatus::Exited
                 };
                 run.child_kill_tx = None;
-                std::mem::take(&mut run.cleanup_files)
+                // Keep paths in RunState so a delayed cleanup task can tell
+                // whether a newer run has since reused the same path.
+                run.cleanup_files.clone()
             } else {
                 Vec::new()
             }
@@ -362,17 +373,37 @@ async fn monitor_run(
         "Run finished"
     );
 
-    // Best-effort cleanup of dropped files. Brief delay so AV / handle lock
-    // releases first.
+    // Best-effort cleanup of dropped files. Wait past the EDR rule's 5s
+    // termination-to-deletion correlation window so this housekeeping
+    // doesn't masquerade as a payload detection. A newer run that reuses
+    // the same path owns cleanup for it; skip the stale path then.
     if !cleanup_files.is_empty() {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        for path in cleanup_files {
-            if let Err(err) = tokio::fs::remove_file(&path).await {
-                tracing::warn!(path = %path.display(), error = %err, "Cleanup remove failed");
-            } else {
-                tracing::info!(path = %path.display(), "Cleanup removed");
+        let cleanup_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(CLEANUP_DELAY_SECONDS)).await;
+            let superseded: Vec<PathBuf> = {
+                let run_slot = cleanup_state.run.lock().unwrap();
+                match run_slot.as_ref() {
+                    Some(run) if run.pid != pid => cleanup_files
+                        .iter()
+                        .filter(|path| run.cleanup_files.contains(path))
+                        .cloned()
+                        .collect(),
+                    _ => Vec::new(),
+                }
+            };
+            for path in cleanup_files {
+                if superseded.contains(&path) {
+                    tracing::info!(path = %path.display(), "Cleanup skipped: path owned by newer run");
+                    continue;
+                }
+                if let Err(err) = tokio::fs::remove_file(&path).await {
+                    tracing::warn!(path = %path.display(), error = %err, "Cleanup remove failed");
+                } else {
+                    tracing::info!(path = %path.display(), "Cleanup removed");
+                }
             }
-        }
+        });
     }
 }
 
